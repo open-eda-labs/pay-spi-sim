@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ var databaseURL = os.Getenv("DATABASE_URL")
 func TestMain(m *testing.M) {
 	if databaseURL == "" {
 		ctx := context.Background()
-		c, err := postgres.Run(ctx, "postgres:18.7",
+		c, err := postgres.Run(ctx, "postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328", // a mesma do compose do pay-platform
 			testcontainers.WithEnv(map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}),
 			postgres.BasicWaitStrategies())
 		if err != nil {
@@ -59,6 +60,7 @@ func TestMain(m *testing.M) {
 type harness struct {
 	t    *testing.T
 	pool *pgxpool.Pool
+	sim  *sim
 	srv  *httptest.Server
 	ispb string
 }
@@ -73,11 +75,20 @@ func newHarness(t *testing.T) *harness {
 	if err := migrate(t.Context(), pool); err != nil {
 		t.Fatal(err)
 	}
-	s := &sim{pool: pool, lateDelay: 700 * time.Millisecond, pollWait: 300 * time.Millisecond}
+	// O ACSC atrasado não fica visível sozinho no teste: arrive() adianta o relógio dele.
+	s := &sim{pool: pool, lateDelay: time.Hour, pollWait: 300 * time.Millisecond, reading: map[string]int{}}
 	srv := httptest.NewServer(s.routes())
 	t.Cleanup(srv.Close)
 	// Um ISPB por teste: as filas de leitura não se misturam.
-	return &harness{t: t, pool: pool, srv: srv, ispb: strings.ToUpper(rand.Text()[:8])}
+	return &harness{t: t, pool: pool, sim: s, srv: srv, ispb: strings.ToUpper(rand.Text()[:8])}
+}
+
+// arrive faz o atraso das respostas agendadas passar: elas ficam visíveis já.
+func (h *harness) arrive() {
+	h.t.Helper()
+	if _, err := h.pool.Exec(h.t.Context(), "UPDATE messages SET visible_at = now() WHERE ispb = $1 AND visible_at > now()", h.ispb); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func (h *harness) e2e(at time.Time) string {
@@ -164,7 +175,7 @@ func TestFailureChosenByAmount(t *testing.T) {
 				}
 			}
 			if c.late {
-				time.Sleep(500 * time.Millisecond)
+				h.arrive()
 				code, _, got = h.pull(next)
 			}
 			if c.messages == nil {
@@ -228,7 +239,7 @@ func TestResendBeforeAnswerAddsNothing(t *testing.T) {
 	if code, _, got := h.pull(h.start()); code != http.StatusNoContent {
 		t.Fatalf("antes da resposta: %d %+v", code, got)
 	}
-	time.Sleep(500 * time.Millisecond)
+	h.arrive()
 	if _, _, got := h.pull(h.start()); len(got) != 1 || got[0].Message.EndToEndID != late {
 		t.Fatalf("depois do atraso: %+v", got)
 	}
@@ -351,5 +362,43 @@ func TestRunServesUntilCanceled(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOversizedOrderIs400(t *testing.T) {
+	h := newHarness(t)
+	// Ordem válida com 1 MiB de espaço: só o limite do corpo a recusa.
+	body := "{" + strings.Repeat(" ", 1<<20) + fmt.Sprintf(`"end_to_end_id":%q,"amount_cents":100}`, h.e2e(time.Now()))
+	if code := h.sendRaw(body); code != http.StatusBadRequest {
+		t.Fatalf("código %d", code)
+	}
+}
+
+func TestSeventhReaderIs429(t *testing.T) {
+	h := newHarness(t)
+	h.sim.pollWait = time.Minute // os 6 leitores ficam no long-poll até o fim do teste
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	for range maxReaders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, h.srv.URL+h.start(), nil)
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for h.sim.readers(h.ispb) < maxReaders {
+		if time.Now().After(deadline) {
+			t.Fatal("os 6 leitores não chegaram")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if code, _, _ := h.pull(h.start()); code != http.StatusTooManyRequests {
+		t.Fatalf("sétimo leitor: %d", code)
 	}
 }

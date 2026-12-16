@@ -19,6 +19,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/open-eda-labs/pay-spi-sim/internal/db"
@@ -41,13 +45,13 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 
 // Prazos: o padrão do net/http é sem prazo nenhum.
 const (
-	lateDelay         = 30 * time.Second // ACSC atrasado: chega depois do reenvio do PSP
-	pollWait          = 5 * time.Second  // long-poll: "alguns segundos" na ICOM
-	readHeaderTimeout = 5 * time.Second
-	readTimeout       = 10 * time.Second
+	lateDelay         = 30 * time.Second          // ACSC atrasado: chega depois do reenvio do PSP
+	pollWait          = 5 * time.Second           // long-poll: "alguns segundos" na ICOM
+	readHeaderTimeout = 5 * time.Second           // cliente lento não segura conexão antes do corpo
+	readTimeout       = 10 * time.Second          // a ordem tem até 4 KiB
 	writeTimeout      = pollWait + 10*time.Second // cobre o long-poll inteiro
 	idleTimeout       = 60 * time.Second          // sem ele, herda o ReadTimeout
-	shutdownTimeout   = 10 * time.Second
+	shutdownTimeout   = 10 * time.Second          // espera o long-poll em curso, 5 s, com folga
 )
 
 func main() {
@@ -79,10 +83,13 @@ func run(ctx context.Context, addr string) error {
 		case <-time.After(time.Second):
 		}
 	}
-	s := &sim{pool: pool, lateDelay: lateDelay, pollWait: pollWait}
+	// shortcut: spans sem exportador; o OTLP entra com o deploy da onda 2.
+	otel.SetTracerProvider(sdktrace.NewTracerProvider())
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	s := &sim{pool: pool, lateDelay: lateDelay, pollWait: pollWait, reading: map[string]int{}}
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.routes(),
+		Handler:           otelhttp.NewHandler(s.routes(), "pay-spi-sim"),
 		BaseContext:       func(net.Listener) context.Context { return ctx }, // desligar encerra o long-poll
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,

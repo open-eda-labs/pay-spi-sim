@@ -16,6 +16,7 @@ INSERT INTO messages (ispb, body, visible_at) VALUES ($1, $2, $3);
 INSERT INTO statement (end_to_end_id, ispb, amount_cents, settled_at) VALUES ($1, $2, $3, $4);
 
 -- Confirma tudo o que saiu até o cursor: o PSP já gravou esses lotes.
+-- shortcut: confirma tudo até o cursor, inclusive lote entregue a outro leitor; vale porque o pay-command-ms tem um leitor só por ISPB. Confirmar por leitor quando houver mais de uma réplica.
 -- name: AckPull :exec
 UPDATE messages SET acked = true WHERE ispb = sqlc.arg(ispb) AND NOT acked AND pull_id <= sqlc.arg(pull_id)::bigint;
 

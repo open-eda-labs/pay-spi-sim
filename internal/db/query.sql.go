@@ -20,6 +20,7 @@ type AckPullParams struct {
 }
 
 // Confirma tudo o que saiu até o cursor: o PSP já gravou esses lotes.
+// shortcut: confirma tudo até o cursor, inclusive lote entregue a outro leitor; vale porque o pay-command-ms tem um leitor só por ISPB. Confirmar por leitor quando houver mais de uma réplica.
 func (q *Queries) AckPull(ctx context.Context, arg AckPullParams) error {
 	_, err := q.db.Exec(ctx, ackPull, arg.Ispb, arg.PullID)
 	return err

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,10 +28,24 @@ const pollEvery = 100 * time.Millisecond
 // Tolerância da data do EndToEndId, para mais ou para menos (decisão 3 do Rafa).
 const dateTolerance = 12 * time.Hour
 
+// Leitores simultâneos por ISPB, como o limite da ICOM; o sétimo recebe 429.
+const maxReaders = 6
+
+// Uma ordem tem dois campos; o limite corta corpo gigante antes de ler.
+const maxOrderBytes = 4 << 10
+
 type sim struct {
 	pool      *pgxpool.Pool
 	lateDelay time.Duration // espera do ACSC atrasado
 	pollWait  time.Duration // espera do long-poll antes do 204
+	mu        sync.Mutex
+	reading   map[string]int // leitores em andamento por ISPB
+}
+
+func (s *sim) readers(ispb string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reading[ispb]
 }
 
 // pacs é a mensagem trocada com o PSP: JSON no lugar do XML assinado do Bacen.
@@ -82,6 +97,7 @@ func (s *sim) outcome(amount int64) outcome {
 func (s *sim) receive(w http.ResponseWriter, r *http.Request) {
 	ispb := r.PathValue("ispb")
 	var o order
+	r.Body = http.MaxBytesReader(w, r.Body, maxOrderBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&o); err != nil || o.AmountCents <= 0 || !endToEndID.MatchString(o.EndToEndID) || o.EndToEndID[1:9] != ispb {
@@ -200,6 +216,19 @@ func (s *sim) pull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.mu.Lock()
+	if s.reading[ispb] >= maxReaders {
+		s.mu.Unlock()
+		http.Error(w, "leitores demais", http.StatusTooManyRequests)
+		return
+	}
+	s.reading[ispb]++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.reading[ispb]--
+	}()
 	deadline := time.Now().Add(s.pollWait)
 	for {
 		pull, batch, err := s.take(r.Context(), ispb, acked)

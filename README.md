@@ -8,12 +8,12 @@ Especificação: [pagamentos.md](https://github.com/open-eda-labs/pay-platform/b
 
 | Rota | Faz |
 |---|---|
-| `POST /api/v1/in/{ispb}/msgs` | Envia a ordem: `{"end_to_end_id": "...", "amount_cents": 1500}`. `201` gravou; `400` ordem inválida, nada gravado; `409` mesmo `EndToEndId` com outro valor, nada muda e sai alerta no log; `500` só no valor de teste abaixo; `503` nada gravado, reenvie. |
+| `POST /api/v1/in/{ispb}/msgs` | Envia a ordem: `{"end_to_end_id": "...", "amount_cents": 1500}`. `201` gravou; `400` ordem inválida ou corpo acima de 4 KiB, nada gravado; `409` mesmo `EndToEndId` com outro valor, nada muda e sai alerta no log; `500` só no valor de teste abaixo; `503` nada gravado, reenvie. |
 | `GET /api/v1/out/{ispb}/stream/start` | Começa a leitura. |
-| `GET /api/v1/out/{ispb}/stream/{cursor}` | Lê com o cursor do `PI-Pull-Next` anterior. |
+| `GET /api/v1/out/{ispb}/stream/{cursor}` | Lê com o cursor do `PI-Pull-Next` anterior. Mais de 6 leituras simultâneas no mesmo ISPB: `429`. |
 
 - **Leitura:** até 10 mensagens por resposta, num array JSON `[{"resource_id": 7, "message": {...}}]`. Sem mensagem, espera 5 s (long-poll) e responde `204`. Toda resposta `200` ou `204` traz `PI-Pull-Next`.
-- **Confirmação pelo cursor:** ler com o cursor devolvido confirma tudo o que saiu até ele. O que não foi confirmado sai de novo, com o mesmo `resource_id`. A leitura escolhe o que está sem confirmação, nunca `id > último`.
+- **Confirmação pelo cursor:** ler com o cursor devolvido confirma tudo o que saiu até ele. O que não foi confirmado sai de novo, com o mesmo `resource_id`. A leitura escolhe o que está sem confirmação, nunca `id > último`. Feito para um leitor por ISPB: com dois, um confirma o lote do outro.
 - **Mensagens:** `{"type": "pacs.002", "end_to_end_id": "...", "status": "ACSC" | "RJCT", "reason": "AM04"}` e `{"type": "pacs.004", "end_to_end_id": "...", "return_id": "D...", "amount_cents": 1500}`.
 - **`EndToEndId`:** pattern do `pacs.008.spi.1.16.xsd` (cópia em `contract/events/payment.updated/schema.yaml`), com o ISPB igual ao da rota. Ordem nova com a data do id fora de 12 h, para mais ou para menos, do horário de processamento: `400` (decisão 3 do Rafa).
 - **Uma resposta final por `EndToEndId`, guardada para sempre** (idempotência sem janela). O reenvio de uma ordem com resposta já visível recebe de novo a mesma resposta; nunca outra. Reenvio de ordem em silêncio ou com ACSC atrasado não gera nada novo.
