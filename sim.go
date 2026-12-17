@@ -42,6 +42,23 @@ type sim struct {
 	reading   map[string]int // leitores em andamento por ISPB
 }
 
+// enter conta mais um leitor do ISPB, se ainda cabe.
+func (s *sim) enter(ispb string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reading[ispb] >= maxReaders {
+		return false
+	}
+	s.reading[ispb]++
+	return true
+}
+
+func (s *sim) leave(ispb string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reading[ispb]--
+}
+
 func (s *sim) readers(ispb string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -208,27 +225,16 @@ type pulled struct {
 // Sem mensagem, espera até pollWait e responde 204. Lote não confirmado volta na leitura seguinte.
 func (s *sim) pull(w http.ResponseWriter, r *http.Request) {
 	ispb, cursor := r.PathValue("ispb"), r.PathValue("cursor")
-	var acked int64
-	if cursor != "start" {
-		var err error
-		if acked, err = strconv.ParseInt(cursor, 10, 64); err != nil {
-			http.Error(w, "cursor inválido", http.StatusBadRequest)
-			return
-		}
+	acked, err := ackedPull(cursor)
+	if err != nil {
+		http.Error(w, "cursor inválido", http.StatusBadRequest)
+		return
 	}
-	s.mu.Lock()
-	if s.reading[ispb] >= maxReaders {
-		s.mu.Unlock()
+	if !s.enter(ispb) {
 		http.Error(w, "leitores demais", http.StatusTooManyRequests)
 		return
 	}
-	s.reading[ispb]++
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.reading[ispb]--
-	}()
+	defer s.leave(ispb)
 	deadline := time.Now().Add(s.pollWait)
 	for {
 		pull, batch, err := s.take(r.Context(), ispb, acked)
@@ -254,6 +260,14 @@ func (s *sim) pull(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(pollEvery):
 		}
 	}
+}
+
+// ackedPull lê o cursor: o número da leitura confirmada; start é nenhuma.
+func ackedPull(cursor string) (int64, error) {
+	if cursor == "start" {
+		return 0, nil
+	}
+	return strconv.ParseInt(cursor, 10, 64)
 }
 
 func (s *sim) take(ctx context.Context, ispb string, acked int64) (pull int64, batch []pulled, err error) {

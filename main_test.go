@@ -316,6 +316,10 @@ func TestPullReturnsTenAndRedeliversUntilCursorMoves(t *testing.T) {
 			t.Fatalf("envio: %d", code)
 		}
 	}
+	// A primeira leitura recebe o número 1: start não pode confirmar nenhuma leitura, nem a 1.
+	if _, err := h.pool.Exec(t.Context(), "SELECT setval('pull_seq', 1, false)"); err != nil {
+		t.Fatal(err)
+	}
 	_, next, first := h.pull(h.start())
 	// Sem seguir o cursor, o lote volta: a leitura nunca perde mensagem.
 	_, _, again := h.pull(h.start())
